@@ -3,6 +3,7 @@
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AdminChatLayoutContext, useAdminPageScrollLock } from "../admin-chat-layout";
 import { supabase } from "@/lib/supabase";
+import { prepareTicketPhoto } from "@/lib/prepare-ticket-photo";
 import { useTicketAttachmentUrls } from "@/lib/use-ticket-attachment-urls";
 import { removeTypingChannel, waitForTypingChannelLeave } from "@/lib/ticket-typing-channel";
 
@@ -55,6 +56,14 @@ function upsertTicketMessage(current: TicketMessage[], message: TicketMessage) {
 
 type ParsedTicketMessage = { text: string; photoPath?: string };
 const ticketPhotoPrefix = "CS_TICKET_PHOTO_V1:";
+const attachmentExtensions: Record<string, string> = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "application/pdf": "pdf",
+};
+const maxAttachmentBytes = 5 * 1024 * 1024;
 
 function parseTicketMessage(value: string): ParsedTicketMessage {
   if (!value.startsWith(ticketPhotoPrefix)) return { text: value };
@@ -149,6 +158,9 @@ export default function AdminTicketsPage() {
   const [priorityFilter, setPriorityFilter] = useState("all");
 
   const [reply, setReply] = useState("");
+  const [replyAttachment, setReplyAttachment] = useState<{ ticketId: string; file: File } | null>(null);
+  const attachmentInputRef = useRef<HTMLInputElement>(null);
+  const sendingReplyRef = useRef(false);
   const [internalNote, setInternalNote] = useState(false);
 
   const [loading, setLoading] = useState(true);
@@ -161,6 +173,7 @@ export default function AdminTicketsPage() {
 
   const selectedTicket =
     tickets.find((ticket) => ticket.id === selectedTicketId) ?? null;
+  const attachment = replyAttachment?.ticketId === selectedTicket?.id ? replyAttachment?.file : undefined;
   const selectedTicketRef = useRef<Ticket | null>(null);
   const conversationReturnScrollRef = useRef(0);
   const deepLinkHandledRef = useRef(false);
@@ -249,6 +262,7 @@ export default function AdminTicketsPage() {
     followMessagesRef.current = true;
     messageEventsRef.current.clear();
     selectedTicketRef.current = tickets.find((ticket) => ticket.id === ticketId) ?? null;
+    setReplyAttachment(null);
     setSelectedTicketId(ticketId);
     markTicketRead(ticketId);
   }, [markTicketRead, tickets]);
@@ -263,6 +277,7 @@ export default function AdminTicketsPage() {
     selectedTicketRef.current = null;
     setMessages([]);
     setReply("");
+    setReplyAttachment(null);
     setError("");
     setNotice("");
   }, []);
@@ -781,11 +796,35 @@ export default function AdminTicketsPage() {
     }
   }
 
+  function selectAttachment(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+    if (!selectedTicket || sendingReplyRef.current || !file) return;
+
+    const isUntypedPdf = !file.type && /\.pdf$/i.test(file.name);
+    if (!Object.hasOwn(attachmentExtensions, file.type) && !isUntypedPdf) {
+      setError("Choose a JPG, PNG, WebP, GIF, or PDF file.");
+      return;
+    }
+    if (file.size > maxAttachmentBytes) {
+      setError("Attachments must be 5 MB or smaller.");
+      return;
+    }
+
+    setError("");
+    setReplyAttachment({
+      ticketId: selectedTicket.id,
+      file: isUntypedPdf ? new File([file], file.name, { type: "application/pdf" }) : file,
+    });
+  }
+
   async function sendReply(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
 
-    if (!selectedTicket || !reply.trim()) return;
+    const messageText = reply.trim();
+    if (!selectedTicket || sendingReplyRef.current || (!messageText && !attachment)) return;
 
+    sendingReplyRef.current = true;
     setSendingReply(true);
     setError("");
     setNotice("");
@@ -819,18 +858,45 @@ export default function AdminTicketsPage() {
         );
       }
 
+      let photoPath: string | undefined;
+      if (attachment) {
+        const isPdf = attachment.type === "application/pdf";
+        if (isPdf && (await attachment.slice(0, 5).text()) !== "%PDF-") {
+          throw new Error("Choose a valid PDF file.");
+        }
+        const file = isPdf ? attachment : await prepareTicketPhoto(attachment);
+        const extension = attachmentExtensions[file.type];
+        if (!extension) throw new Error("Choose a supported attachment.");
+
+        photoPath = `${selectedTicket.id}/${user.id}/${crypto.randomUUID()}.${extension}`;
+        const { error: uploadError } = await supabase.storage.from("ticket-attachments").upload(photoPath, file, {
+          cacheControl: "3600",
+          contentType: file.type,
+          upsert: false,
+        });
+        if (uploadError) throw new Error(`The attachment could not be uploaded: ${uploadError.message}`);
+      }
+
+      const storedMessage = photoPath
+        ? `${ticketPhotoPrefix}${JSON.stringify({ version: 1, text: messageText, photoPath })}`
+        : messageText;
+
       const { data: savedMessage, error: insertError } = await supabase
         .from("ticket_messages")
         .insert({
           ticket_id: selectedTicket.id,
           sender_id: user.id,
-          message: reply.trim(),
+          message: storedMessage,
           is_internal: false,
         })
         .select("id, ticket_id, sender_id, message, is_internal, created_at")
         .single();
 
       if (insertError) {
+        if (photoPath) {
+          const { error: cleanupError } = await supabase.storage.from("ticket-attachments").remove([photoPath]);
+          if (cleanupError) console.warn("Could not remove the unused ticket attachment:", cleanupError.message);
+        }
         throw new Error(
           `Could not send reply: ${insertError.message}`
         );
@@ -853,8 +919,11 @@ export default function AdminTicketsPage() {
         console.warn("Reply saved, but ticket timestamp was not updated:", touchTicketError.message);
       }
 
-      setReply("");
-      setNotice("Your reply was saved successfully.");
+      if (selectedTicketRef.current?.id === selectedTicket.id) {
+        setReply((current) => current.trim() === messageText ? "" : current);
+        setReplyAttachment(null);
+        setNotice("Your reply was saved successfully.");
+      }
 
       await Promise.all([loadMessages(selectedTicket, true), loadTickets(true)]);
     } catch (err) {
@@ -864,6 +933,7 @@ export default function AdminTicketsPage() {
           : "Could not send your reply."
       );
     } finally {
+      sendingReplyRef.current = false;
       setSendingReply(false);
     }
   }
@@ -1190,7 +1260,19 @@ export default function AdminTicketsPage() {
 
                 <form onSubmit={sendReply} className="admin-chat-composer shrink-0 border-t border-white/[0.07] bg-gradient-to-b from-[#0a1b2b] to-[#071522] p-3 sm:px-5 sm:py-4">
                   <label htmlFor="admin-ticket-reply" className="sr-only">Write a message to the client</label>
+                  <input ref={attachmentInputRef} type="file" accept="image/jpeg,image/png,image/webp,image/gif,application/pdf,.pdf" className="hidden" aria-label="Choose a photo or PDF" onChange={selectAttachment} />
+                  {attachment && (
+                    <div className="mb-2 flex min-w-0 items-center gap-2 text-xs text-slate-400">
+                      <span className="truncate">{attachment.name}</span>
+                      <button type="button" onClick={() => setReplyAttachment(null)} disabled={sendingReply} className="shrink-0 text-rose-200 hover:text-rose-100 disabled:opacity-50">Remove</button>
+                    </div>
+                  )}
                   <div className="flex min-h-[56px] items-center gap-3 rounded-2xl border border-white/[0.11] bg-[#17212b] px-3 shadow-inner shadow-black/20 transition focus-within:border-cyan-200/40 focus-within:ring-2 focus-within:ring-cyan-300/10">
+                    <button type="button" onClick={() => attachmentInputRef.current?.click()} disabled={sendingReply} aria-label="Attach a photo or PDF" title="Attach a photo or PDF" className="grid size-10 shrink-0 place-items-center rounded-full text-slate-400 transition hover:bg-white/[0.06] hover:text-cyan-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-200/50 disabled:opacity-50">
+                      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" className="size-6" stroke="currentColor" strokeWidth="1.8">
+                        <path strokeLinecap="round" strokeLinejoin="round" d="m7.5 12.75 6.97-6.97a4.24 4.24 0 0 1 6 6l-8.15 8.15a5.9 5.9 0 1 1-8.35-8.35l8.19-8.18m-2.54 11.48 6.2-6.2" />
+                      </svg>
+                    </button>
                     <textarea
                       id="admin-ticket-reply"
                       value={reply}
@@ -1198,7 +1280,7 @@ export default function AdminTicketsPage() {
                       onKeyDown={(event) => {
                         if (event.key === "Enter" && !event.shiftKey) {
                           event.preventDefault();
-                          if (reply.trim()) event.currentTarget.form?.requestSubmit();
+                          if (reply.trim() || attachment) event.currentTarget.form?.requestSubmit();
                         }
                       }}
                       rows={1}
@@ -1206,7 +1288,7 @@ export default function AdminTicketsPage() {
                       placeholder="Write a message..."
                       className="max-h-28 min-h-10 min-w-0 flex-1 resize-none overflow-y-auto bg-transparent px-1 py-2.5 text-sm leading-5 text-white outline-none placeholder:text-slate-400"
                     />
-                    {reply.trim() && (
+                    {(reply.trim() || attachment) && (
                       <button type="submit" disabled={sendingReply} aria-label={sendingReply ? "Sending message" : "Send message"} title="Send message" className="grid size-10 shrink-0 place-items-center rounded-full bg-emerald-400 text-[#062017] shadow-md shadow-emerald-950/25 transition hover:bg-emerald-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-100/80 focus-visible:ring-offset-2 focus-visible:ring-offset-[#17212b] disabled:cursor-not-allowed disabled:opacity-60">
                         {sendingReply ? <span className="text-xs font-bold">…</span> : (
                           <svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor" className="size-5"><path d="M3.4 20.7 21 12 3.4 3.3l.1 6.8 12 1.9-12 1.9-.1 6.8Z" /></svg>
