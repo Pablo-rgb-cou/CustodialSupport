@@ -158,6 +158,11 @@ export default function AdminTicketsPage() {
   const [priorityFilter, setPriorityFilter] = useState("all");
 
   const [reply, setReply] = useState("");
+  const [messageAction, setMessageAction] = useState<
+    { id: string; kind: "edit"; draft: string; original: string } | { id: string; kind: "delete"; original: string } | null
+  >(null);
+  const [savingMessageAction, setSavingMessageAction] = useState(false);
+  const savingMessageActionRef = useRef(false);
   const [replyAttachment, setReplyAttachment] = useState<{ ticketId: string; file: File } | null>(null);
   const attachmentInputRef = useRef<HTMLInputElement>(null);
   const sendingReplyRef = useRef(false);
@@ -263,6 +268,7 @@ export default function AdminTicketsPage() {
     messageEventsRef.current.clear();
     selectedTicketRef.current = tickets.find((ticket) => ticket.id === ticketId) ?? null;
     setReplyAttachment(null);
+    setMessageAction(null);
     setSelectedTicketId(ticketId);
     markTicketRead(ticketId);
   }, [markTicketRead, tickets]);
@@ -278,6 +284,7 @@ export default function AdminTicketsPage() {
     setMessages([]);
     setReply("");
     setReplyAttachment(null);
+    setMessageAction(null);
     setError("");
     setNotice("");
   }, []);
@@ -938,6 +945,56 @@ export default function AdminTicketsPage() {
     }
   }
 
+  async function manageReply(message: TicketMessage) {
+    const action = messageAction;
+    if (!action || action.id !== message.id || savingMessageActionRef.current ||
+        message.sender_id !== currentAdminId || message.is_internal ||
+        selectedTicketRef.current?.id !== message.ticket_id) return;
+
+    const content = parseTicketMessage(action.original);
+    const draft = action.kind === "edit" ? action.draft.trim() : "";
+    if (action.kind === "edit" && !draft && !content.photoPath) {
+      setError("Write a reply before saving.");
+      return;
+    }
+    const updatedMessage = content.photoPath || draft.startsWith(ticketPhotoPrefix)
+      ? `${ticketPhotoPrefix}${JSON.stringify({ version: 1, text: draft, photoPath: content.photoPath ?? "" })}`
+      : draft;
+
+    savingMessageActionRef.current = true;
+    setSavingMessageAction(true);
+    setError("");
+    setNotice("");
+    try {
+      const { data, error: mutationError } = await supabase.rpc("manage_own_ticket_reply", {
+        reply_id: message.id,
+        reply_ticket_id: message.ticket_id,
+        original_message: action.original,
+        replacement_message: action.kind === "edit" ? updatedMessage : null,
+      });
+      if (mutationError) throw new Error(mutationError.message);
+      if (!data) throw new Error("This reply has changed or is no longer available. Reopen the action and try again.");
+
+      if (selectedTicketRef.current?.id === message.ticket_id) {
+        const replacement = action.kind === "edit" ? { ...message, message: updatedMessage } : null;
+        messagesRevisionRef.current += 1;
+        messageEventsRef.current.set(message.id, { revision: messagesRevisionRef.current, message: replacement });
+        setMessages((current) => replacement
+          ? upsertTicketMessage(current, replacement)
+          : current.filter((item) => item.id !== message.id));
+        setNotice(action.kind === "edit" ? "Reply updated." : "Reply deleted.");
+      }
+      setMessageAction((current) => current === action ? null : current);
+    } catch (cause) {
+      if (selectedTicketRef.current?.id === message.ticket_id) {
+        setError(cause instanceof Error ? cause.message : "Could not change the reply.");
+      }
+    } finally {
+      savingMessageActionRef.current = false;
+      setSavingMessageAction(false);
+    }
+  }
+
   const countByStatus = (status: TicketStatus) =>
     tickets.filter((ticket) => ticket.status === status).length;
 
@@ -1155,6 +1212,9 @@ export default function AdminTicketsPage() {
                     {messages.map((message) => {
                       const isAdminMessage = message.sender_id === currentAdminId;
                       const content = parseTicketMessage(message.message);
+                      const action = isAdminMessage && !message.is_internal && messageAction?.id === message.id
+                        ? messageAction
+                        : null;
                       const photoBelongsToTicket = content.photoPath?.startsWith(
                         `${message.ticket_id}/`
                       ) ?? false;
@@ -1185,7 +1245,17 @@ export default function AdminTicketsPage() {
                                   )}
                               </p>
                             </div>
-                            {content.text && (
+                            {action?.kind === "edit" ? (
+                              <textarea
+                                aria-label="Edit reply"
+                                value={action.draft}
+                                onChange={(event) => setMessageAction({ ...action, draft: event.target.value })}
+                                disabled={savingMessageAction}
+                                maxLength={10000}
+                                rows={3}
+                                className="mt-2 w-full min-w-[12rem] rounded-lg border border-white/20 bg-[#142334] px-2 py-1.5 text-sm text-white"
+                              />
+                            ) : content.text && (
                               <p className="whitespace-pre-wrap break-words text-sm leading-5 text-slate-100 [overflow-wrap:anywhere]">
                                 {content.text}
                                 {!content.photoPath && (
@@ -1235,6 +1305,24 @@ export default function AdminTicketsPage() {
                               <time className="mt-1 block whitespace-nowrap text-right text-[10px] leading-4 text-slate-300/70">
                                 {formatChatTime(message.created_at)}
                               </time>
+                            )}
+                            {isAdminMessage && !message.is_internal && (
+                              <div className="mt-2 flex flex-wrap items-center justify-end gap-3 text-xs">
+                                {action ? (
+                                  <>
+                                    {action.kind === "delete" && <span className="text-slate-200">Delete this reply for everyone?</span>}
+                                    <button type="button" onClick={() => setMessageAction(null)} disabled={savingMessageAction} className="text-slate-200 hover:underline disabled:opacity-50">Cancel</button>
+                                    <button type="button" onClick={() => void manageReply(message)} disabled={savingMessageAction} className={action.kind === "delete" ? "text-rose-200 hover:underline disabled:opacity-50" : "text-cyan-100 hover:underline disabled:opacity-50"}>
+                                      {action.kind === "delete" ? "Confirm delete" : "Save changes"}
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <button type="button" disabled={savingMessageAction} onClick={() => { setError(""); setMessageAction({ id: message.id, kind: "edit", draft: content.text, original: message.message }); }} className="text-cyan-100 hover:underline disabled:opacity-50">Edit</button>
+                                    <button type="button" disabled={savingMessageAction} onClick={() => { setError(""); setMessageAction({ id: message.id, kind: "delete", original: message.message }); }} className="text-rose-200 hover:underline disabled:opacity-50">Delete</button>
+                                  </>
+                                )}
+                              </div>
                             )}
                           </article>
                         </div>
