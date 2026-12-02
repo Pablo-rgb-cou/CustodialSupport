@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { DashboardWelcome, RecentAccountActivity, SupportToolkit } from "@/app/components/DashboardOverview";
 import ClientTicketCards from "@/app/components/ClientTicketCards";
+import { useTicketReadReceipts } from "@/lib/use-ticket-read-receipts";
 import { useTicketAttachmentUrls } from "@/lib/use-ticket-attachment-urls";
 import { useClientTicketUnread } from "@/lib/use-client-ticket-unread";
 import { prepareTicketPhoto } from "@/lib/prepare-ticket-photo";
@@ -299,6 +300,12 @@ const ticketPhotoPaths = ticketMessages.flatMap((message) => {
 });
 const { urls: ticketPhotoUrls, retry: retryTicketPhoto } = useTicketAttachmentUrls(currentUserId, selectedTicketId, ticketPhotoPaths);
 const [ticketPhotoViewerUrl, setTicketPhotoViewerUrl] = useState<string | null>(null);
+const seenReplies = useTicketReadReceipts(
+  currentUserId,
+  activeSection === "Support tickets" ? selectedTicketId : null,
+  clientConversationScrollRef,
+  !loadingTicketMessages && ticketMessages.length > 0 && !popupNotification && !ticketPhotoViewerUrl && !selectedNotification && !mobileMenuOpen,
+);
 const ticketPhotoInputRef = useRef<HTMLInputElement | null>(null);
 const [sendingTicketReply, setSendingTicketReply] = useState(false);
 
@@ -1803,6 +1810,13 @@ Custodial<span className="text-cyan-300">Support</span>
                                 <time className="mt-1 block whitespace-nowrap text-right text-[10px] leading-4 text-slate-300/70">
                                   {formatChatTime(message.created_at)}
                                 </time>
+                              )}
+                              {isOwnMessage ? (
+                                <span className={`mt-1 block text-right text-[10px] ${seenReplies.has(message.id) ? "text-cyan-100" : "text-slate-300"}`}>
+                                  {seenReplies.has(message.id) ? "✓ Seen" : "Sent"}
+                                </span>
+                              ) : (
+                                <span aria-hidden="true" data-ticket-receipt-id={message.ticket_id === selectedTicketId ? message.id : undefined} className="block size-px" />
                               )}
                             </article>
                           </div>

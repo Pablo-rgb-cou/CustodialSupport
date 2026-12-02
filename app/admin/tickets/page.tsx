@@ -4,6 +4,7 @@ import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, u
 import { AdminChatLayoutContext, useAdminPageScrollLock } from "../admin-chat-layout";
 import { supabase } from "@/lib/supabase";
 import { prepareTicketPhoto } from "@/lib/prepare-ticket-photo";
+import { useTicketReadReceipts } from "@/lib/use-ticket-read-receipts";
 import { useTicketAttachmentUrls } from "@/lib/use-ticket-attachment-urls";
 import { removeTypingChannel, waitForTypingChannelLeave } from "@/lib/ticket-typing-channel";
 
@@ -191,6 +192,7 @@ export default function AdminTicketsPage() {
   const messagesRevisionRef = useRef(0);
   const messageEventsRef = useRef(new Map<string, { revision: number; message: TicketMessage | null }>());
   const messagesPanelRef = useRef<HTMLDivElement | null>(null);
+  const seenReplies = useTicketReadReceipts(currentAdminId, openConversationId, messagesPanelRef, !loadingMessages && messages.length > 0 && !ticketPhotoViewerUrl);
   const followMessagesRef = useRef(true);
   useAdminPageScrollLock(Boolean(ticketPhotoViewerUrl));
 
@@ -1306,8 +1308,14 @@ export default function AdminTicketsPage() {
                                 {formatChatTime(message.created_at)}
                               </time>
                             )}
+                            {!message.is_internal && message.ticket_id === selectedTicket.id && message.sender_id === selectedTicket.client_id && (
+                              <span aria-hidden="true" data-ticket-receipt-id={message.id} className="block size-px" />
+                            )}
                             {isAdminMessage && !message.is_internal && (
                               <div className="mt-2 flex flex-wrap items-center justify-end gap-3 text-xs">
+                                <span className={seenReplies.has(message.id) ? "text-cyan-100" : "text-slate-300"}>
+                                  {seenReplies.has(message.id) ? "✓ Seen" : "Sent"}
+                                </span>
                                 {action ? (
                                   <>
                                     {action.kind === "delete" && <span className="text-slate-200">Delete this reply for everyone?</span>}
